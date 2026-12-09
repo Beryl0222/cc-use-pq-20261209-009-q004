@@ -26,7 +26,8 @@ export function missing(result:Result){
 export function meterUse(input:Ingested){
   const configured=input.ledger.registry.roster().meters;
   const work=new Map<string,Result[]>();
-  for(const result of input.ledger.results()){
+  // 回路试验的总表与分表是同一试验的各路记录，仪表维度按每一路单表结果统计。
+  for(const result of input.ledger.channelResults()){
     const meter=result.header.meter;
     const values=work.get(meter)??[];
     values.push(result);

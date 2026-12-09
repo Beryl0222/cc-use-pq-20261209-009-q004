@@ -8,6 +8,9 @@ export interface Slice {
   mc:number;
   intervalMwms:number;
   source:Corrected["source"];
+  // 回路合成区间可能由多路分表共同构成；source 保留首选真实行，sources 保留全部依据。
+  sources?:Corrected["source"][];
+  basis?:"total"|"branches";
 }
 
 export interface PhaseResult {
@@ -86,7 +89,8 @@ export function locateEnergy(phases:PhaseResult[],from:number,to:number){
       const b=Math.min(to,row.to);
       if(a<b){
         energy+=(b-a)*row.mw;
-        matching.push({phase:phase.id,from:a,to:b,mw:row.mw,source:row.source});
+        matching.push({phase:phase.id,from:a,to:b,mw:row.mw,source:row.source,
+          sources:row.sources??[row.source],basis:row.basis??"total"});
       }
     }
   }

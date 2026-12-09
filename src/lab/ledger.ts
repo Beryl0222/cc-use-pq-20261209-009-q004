@@ -4,6 +4,7 @@ import {type Header,type Transaction} from "../tape/transactions.js";
 import {type Registry} from "./registry.js";
 import {calibrate,spread,type Note,type Corrected} from "./calibration.js";
 import {integrate,type PhaseResult} from "./energy.js";
+import {buildLoop,type LoopView} from "./loop.js";
 
 export interface Result {
   header:Header;
@@ -18,12 +19,16 @@ export interface Result {
   bounds:ReturnType<typeof spread>;
   family:string;
   specimenLabel:string;
+  /** 同一试验号按登记回路合并后的核对视图（单表试验为 single 视图）。 */
+  loop?:LoopView;
 }
 
 export interface Receipt {
   run:string;
   bench:string;
   seq:number;
+  /** 本份来件对应的仪表；回路试验的每一路各有一张收件。 */
+  meter?:string;
   status:"accepted"|"duplicate"|"void";
   from:number;
   to:number;
@@ -31,6 +36,29 @@ export interface Receipt {
   original:Source;
 }
 
+interface ChannelEntry {
+  meter:string;
+  semantic:string;
+  packet:Transaction;
+  result:Result;
+}
+
+interface RunIdentity {
+  bench:string;
+  specimen:string;
+  protocol:string;
+  started:number;
+  seq:number;
+}
+
+interface RunRecord {
+  run:string;
+  identity:RunIdentity;
+  channels:Map<string,ChannelEntry>;
+  order:string[];
+  aggregate:Result;
+  view:LoopView;
+}
 function build(packet:Transaction,registry:Registry):Result{
   const {header,points,comments,end}=packet;
   const assignment=registry.authenticate(header);
@@ -62,7 +90,7 @@ function build(packet:Transaction,registry:Registry):Result{
 }
 
 export class Ledger {
-  private readonly byRun=new Map<string,{semantic:string;result:Result}>();
+  private readonly byRun=new Map<string,RunRecord>();
   private readonly byBench=new Map<string,{sequence:number;start:number}>();
   private readonly receipts:Receipt[]=[];
   private readonly indexedLines=new Map<number,Source>();
@@ -73,35 +101,94 @@ export class Ledger {
   submit(packet:Transaction){
     const {run,bench,seq,started,source}=packet.header;
     check(this.receipts.length<1500,"run_limit",source.from,"单份来件包含过多试验");
-    const prior=this.byRun.get(run);
-    if(prior){
-      check(prior.semantic===packet.semantic,"run_conflict",source.from,"同编号试验与此前记录不同");
-      const original=prior.result.header.source;
-      this.receipts.push({run,bench,seq,status:"duplicate",from:source.from,to:packet.end.to,source,original});
-      this.indexedLines.set(source.from,source);
+    const existing=this.byRun.get(run);
+    if(existing){
+      const channel=existing.channels.get(packet.header.meter);
+      if(channel){
+        check(channel.semantic===packet.semantic,"run_conflict",source.from,"同编号同仪表的试验与此前记录不同");
+        this.receipts.push({run,bench,seq,meter:packet.header.meter,status:"duplicate",from:source.from,
+          to:packet.end.to,source,original:channel.result.header.source});
+        this.indexedLines.set(source.from,source);
+        return;
+      }
+      const identity=existing.identity;
+      check(identity.bench===bench&&identity.specimen===packet.header.specimen&&
+        identity.protocol===packet.header.protocol&&identity.started===started&&identity.seq===seq,
+        "channel_identity",source.from,"同一试验号的各仪表分路必须对应同一次试验登记");
+      check(this.points+packet.points.length<=65_536,"point_total",source.from,"来件读数超过总容量");
+      const result=build(packet,this.registry);
+      existing.channels.set(packet.header.meter,{meter:packet.header.meter,semantic:packet.semantic,packet,result});
+      existing.order.push(packet.header.meter);
+      this.points+=packet.points.length;
+      this.receipts.push({run,bench,seq,meter:packet.header.meter,
+        status:result.state==="void"?"void":"accepted",from:source.from,to:packet.end.to,source,original:source});
+      for(const item of result.lines) this.indexedLines.set(item.from,item);
+      this.refresh(existing);
       return;
     }
     const last=this.byBench.get(bench);
     check(seq===(last?.sequence??0)+1&&(!last||last.start<=started),"run_sequence",source.from,"试验台编号或时间不连续");
     check(this.points+packet.points.length<=65_536,"point_total",source.from,"来件读数超过总容量");
     const result=build(packet,this.registry);
-    this.byRun.set(run,{semantic:packet.semantic,result});
+    const record:RunRecord={
+      run,
+      identity:{bench,specimen:packet.header.specimen,protocol:packet.header.protocol,started,seq},
+      channels:new Map([[packet.header.meter,{meter:packet.header.meter,semantic:packet.semantic,packet,result}]]),
+      order:[packet.header.meter],
+      aggregate:result,
+      view:undefined as unknown as LoopView
+    };
+    this.byRun.set(run,record);
     this.byBench.set(bench,{sequence:seq,start:started});
-    this.receipts.push({run,bench,seq,status:result.state==="void"?"void":"accepted",from:source.from,
-      to:packet.end.to,source,original:source});
     this.points+=packet.points.length;
+    this.receipts.push({run,bench,seq,meter:packet.header.meter,
+      status:result.state==="void"?"void":"accepted",from:source.from,to:packet.end.to,source,original:source});
     for(const item of result.lines) this.indexedLines.set(item.from,item);
+    this.refresh(record);
+  }
+
+  private refresh(record:RunRecord){
+    const method=this.registry.requireProtocol(record.identity.protocol);
+    const circuits=this.registry.roster().circuits;
+    const input={run:record.run,identity:record.identity,
+      channels:record.order.map(meter=>record.channels.get(meter)!)};
+    const {aggregate,view}=buildLoop(input,circuits,method);
+    aggregate.loop=view;
+    record.aggregate=aggregate;
+    record.view=view;
   }
 
   results(){
-    return [...this.byRun.values()].map(row=>row.result)
+    return [...this.byRun.values()].map(row=>row.aggregate)
       .sort((a,b)=>compare(a.header.bench,b.header.bench)||a.header.seq-b.header.seq);
   }
 
   result(id:string){
-    const known=this.byRun.get(id)?.result;
+    const known=this.byRun.get(id);
     check(known,"run_unknown",0,"没有已受理的此项试验");
-    return known;
+    return known.aggregate;
+  }
+
+  runView(id:string):LoopView{
+    const known=this.byRun.get(id);
+    check(known,"run_unknown",0,"没有已受理的此项试验");
+    return known.view;
+  }
+
+  views():LoopView[]{
+    return [...this.byRun.values()].map(row=>row.view);
+  }
+
+  /** 同一试验号下每一路仪表各自的单表核算结果（用于仪表维度统计与原始证明）。 */
+  channelsOf(id:string):Result[]{
+    const known=this.byRun.get(id);
+    check(known,"run_unknown",0,"没有已受理的此项试验");
+    return known.order.map(meter=>known.channels.get(meter)!.result);
+  }
+
+  /** 全部已受理仪表分路的单表结果。 */
+  channelResults():Result[]{
+    return [...this.byRun.values()].flatMap(record=>record.order.map(meter=>record.channels.get(meter)!.result));
   }
 
   history(){return [...this.receipts];}

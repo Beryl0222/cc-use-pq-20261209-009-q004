@@ -14,6 +14,7 @@ import {daily,repeatability} from "./office/statistics.js";
 import {convert} from "./tape/import.js";
 import {render} from "./office/print.js";
 import {rosterReview} from "./office/inventory.js";
+import {loopList,loopDetail,loopRequest,closeLoopConfirmation,verifyLoopConfirmation} from "./office/loops.js";
 
 const options=["--registry","--input","--chunk"];
 const findings=["--family","--protocol","--label"];
@@ -22,7 +23,8 @@ const commands:Record<string,string[]>={
   intake:[],plan:["--request"],"plan-close":["--request","--output"],"plan-verify":["--request","--report"],
   quality:["--request"],compliance:[],reference:["--request"],expired:["--at"],
   daily:["--from","--to"],repeatability:["--specimen","--protocol"],
-  registry:[],
+  registry:[],circuits:[],circuit:[],loops:[],loop:["--run"],reconcile:["--run"],"loop-review":["--run"],
+  "loop-confirm":["--request","--output"],"loop-close":["--request","--output"],"loop-verify":["--request","--report"],
   test:["--run"],
   missing:["--run"],
   segment:["--run","--from","--to"],
@@ -56,6 +58,11 @@ const help=[
   "daily --from 时刻 --to 时刻 查看办理周期",
   "repeatability --specimen 样品 --protocol 协议 比较重复试验",
   "registry 查看有效的登记与协议",
+  "circuits 查看登记的总表-分表回路关系（circuit 同义）",
+  "loops 按回路汇总同一次试验的总表与各分路覆盖、偏差和整机耗能",
+  "loop --run 试验号 查看回路分段核对、真实来源与受影响阶段（reconcile/loop-review 同义）",
+  "loop-confirm --request 确认.json --output 回执.json 值班员确认偏差影响的阶段（loop-close 同义）",
+  "loop-verify --request 确认.json --report 回执.json 复算回路确认回执",
   "test --run 试验号 查看过程、阶段和原始位置",
   "missing --run 试验号 确定未盖全的采样时间",
   "segment --run 试验号 --from 毫秒 --to 毫秒 复算区间",
@@ -111,7 +118,7 @@ class Args {
   }
 }
 
-const diagnostics=new Set(["intake","test","missing","segment","receipts","meters","benches","families","queue","evidence","preview","plan","quality","compliance","reference","expired","daily","repeatability","roster"]);
+const diagnostics=new Set(["intake","test","missing","segment","receipts","meters","benches","families","queue","evidence","preview","plan","quality","compliance","reference","expired","daily","repeatability","roster","circuits","circuit","loops","loop","reconcile","loop-review","loop-confirm","loop-close","loop-verify"]);
 
 async function execute(command:string,raw:string[]){
   const args=new Args(command,raw);
@@ -140,6 +147,23 @@ async function execute(command:string,raw:string[]){
     case "daily":return daily(input,args.integer("--from",0,8_000_000_100_000),args.integer("--to",0,8_000_000_100_000));
     case "repeatability":return repeatability(input,args.id("--specimen"),args.id("--protocol"));
     case "roster":return rosterReview(input);
+    case "circuits":
+    case "circuit":return {circuits:input.ledger.registry.roster().circuits};
+    case "loops":return loopList(input);
+    case "loop":
+    case "reconcile":
+    case "loop-review":
+      return loopDetail(input,args.id("--run"));
+    case "loop-confirm":
+    case "loop-close":{
+      const request=loopRequest(await loadJson(args.value("--request"),128_000));
+      const result=closeLoopConfirmation(input,request);
+      await saveNew(args.value("--output"),JSON.stringify(result,null,2)+"\n");
+      return {digest:result.digest,run:result.run,phases:result.phases};
+    }
+    case "loop-verify":
+      return verifyLoopConfirmation(input,loopRequest(await loadJson(args.value("--request"),128_000)),
+        await loadJson(args.value("--report"),8*1024*1024));
     case "print":{
       const output=render(input,args.chosen());
       await saveNew(args.value("--output"),output.content);

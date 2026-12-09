@@ -1,6 +1,7 @@
 import {type Header} from "../tape/transactions.js";
 import {check,digest} from "../tape/lines.js";
 import {compare,key,label,list,maxTick,number,object,unique} from "../tape/fields.js";
+import {type Circuit,readCircuitList} from "./circuit.js";
 
 export interface Phase {
   id:string;
@@ -95,9 +96,16 @@ export class Registry {
   private meters:Map<string,Instrument>;
   private samples:Map<string,Sample>;
   private benches:Map<string,Bench>;
+  private circuits:Map<string,Circuit>;
 
   constructor(raw:unknown){
-    const row=object(raw,["lab","protocols","meters","samples","benches"]);
+    check(raw!==null&&typeof raw==="object"&&!Array.isArray(raw),"object",0,"登记须是对象");
+    const row=raw as Record<string,unknown>;
+    for(const keyName of ["lab","protocols","meters","samples","benches"]){
+      check(Object.hasOwn(row,keyName),"fields",0,"录入字段与约定不符");
+    }
+    const allowed=new Set(["lab","protocols","meters","samples","benches","circuits","loops","circuit"]);
+    check(Object.keys(row).every(keyName=>allowed.has(keyName)),"fields",0,"录入字段与约定不符");
     this.lab=key(row.lab);
     this.protocols=unique(list(row.protocols,64).map(protocol),p=>p.id,"protocol");
     this.meters=unique(list(row.meters,200).map(meter),m=>m.id,"meter");
@@ -111,8 +119,26 @@ export class Registry {
     for(const instrument of this.meters.values()){
       check(instrument.stations.length&&instrument.stations.every(b=>this.benches.has(b)),"station_ref",0,"仪器引用未知试验台");
     }
-    this.fingerprint=digest(JSON.stringify({lab:this.lab,protocols:sorted(this.protocols),
-      meters:sorted(this.meters),samples:sorted(this.samples),benches:sorted(this.benches)}));
+    const refs={benches:this.benches,meters:this.meters,protocols:new Set(this.protocols.keys())};
+    this.circuits=unique(readCircuitList(row,refs),c=>c.id,"circuit");
+    const wiring=new Map<string,string>();
+    for(const circuit of this.circuits.values()){
+      for(const meterId of [circuit.root,...circuit.branches.map(b=>b.meter)]){
+        const link=circuit.bench+"/"+meterId;
+        check(!wiring.has(link),"circuit_meter_shared",0,"同一试验台的仪表只能登记在一个回路关系中");
+        wiring.set(link,circuit.id);
+      }
+    }
+    const fingerprintPayload:Record<string,unknown>={lab:this.lab,protocols:sorted(this.protocols),
+      meters:sorted(this.meters),samples:sorted(this.samples),benches:sorted(this.benches)};
+    if(this.circuits.size) fingerprintPayload.circuits=sorted(this.circuits);
+    this.fingerprint=digest(JSON.stringify(fingerprintPayload));
+  }
+
+  requireProtocol(id:string):Protocol{
+    const method=this.protocols.get(id);
+    check(method,"protocol_ref",0,"试验引用未知协议");
+    return method;
   }
 
   authenticate(header:Header){
@@ -132,7 +158,8 @@ export class Registry {
 
   roster(){
     return {lab:this.lab,protocols:sorted(this.protocols),samples:sorted(this.samples),
-      meters:sorted(this.meters),benches:sorted(this.benches),fingerprint:this.fingerprint};
+      meters:sorted(this.meters),benches:sorted(this.benches),circuits:sorted(this.circuits),
+      fingerprint:this.fingerprint};
   }
 }
 

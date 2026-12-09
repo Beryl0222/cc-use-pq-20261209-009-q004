@@ -23,8 +23,9 @@ export function references(raw:unknown){
 
 export function reviewReference(input:Ingested,values:Reference[]){
   const checks=values.map(reference=>{
-    const result=input.ledger.result(reference.run);
-    check(result.header.meter===reference.meter,"reference_meter",0,"参考值与试验仪器不符");
+    const channels=input.ledger.channelsOf(reference.run);
+    const result=channels.find(row=>row.header.meter===reference.meter);
+    check(result,"reference_meter",0,"参考值与试验仪器不符");
     const readings=result.phases.flatMap(phase=>phase.intervals)
       .filter(interval=>interval.from<=reference.point&&reference.point<interval.to);
     check(readings.length<=1,"reference_interval",0,"重复计量区间");
@@ -50,10 +51,10 @@ export function reviewReference(input:Ingested,values:Reference[]){
 export function expired(input:Ingested,at:number){
   const registry=input.ledger.registry.roster();
   return registry.meters.map(device=>{
-    const records=input.ledger.results().filter(row=>row.header.meter===device.id);
+    const records=input.ledger.channelResults().filter(row=>row.header.meter===device.id);
     const last=records.reduce<number|null>((previous,row)=>previous===null?row.header.started:Math.max(previous,row.header.started),null);
     return {device:device.id,lastTrial:last,validFrom:device.validFrom,validUntil:device.validUntil,
       status:at<device.validFrom?"not_started":at>=device.validUntil?"expired":"valid",
-      waiting:records.filter(row=>row.state==="needs_review").map(row=>row.header.run)};
+      waiting:[...new Set(records.filter(row=>row.state==="needs_review").map(row=>row.header.run))].sort(compare)};
   });
 }
